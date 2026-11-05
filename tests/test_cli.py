@@ -24,3 +24,13 @@ def test_terms_set_and_list(tmp_path, monkeypatch, capsys):
     assert main(["terms", "set", "заявки", "өтінімдер"]) == 0
     assert main(["terms", "list"]) == 0
     assert "өтінімдер" in capsys.readouterr().out
+
+
+def test_escalate_needs_a_listed_provider(make_docx, tmp_path, monkeypatch):
+    import pytest
+    monkeypatch.chdir(tmp_path)
+    src = make_docx(["Договор поставки товара."])
+    with pytest.raises(SystemExit, match="not in --providers"):
+        main(["translate", src, str(tmp_path / "o.docx"), "--providers", "fake", "--escalate", "claude=x"])
+    assert main(["translate", src, str(tmp_path / "o.docx"), "--providers", "fake",
+                 "--escalate", "fake=strong"]) == 0

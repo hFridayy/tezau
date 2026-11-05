@@ -76,6 +76,11 @@ def cmd_translate(args) -> int:
     if not os.path.exists(args.input):
         sys.exit(f"File not found: {args.input}")
     providers = make_providers(args.providers, parse_pairs(args.model, "model"))
+    escalate = {}
+    for name, model in parse_pairs(args.escalate, "escalate").items():
+        if name not in {p.name for p in providers}:
+            sys.exit(f"--escalate {name}=...: {name} is not in --providers")
+        escalate[name] = make_providers(name, {name: model})[0]
     dry_run = any(p.name == "fake" for p in providers)
     if dry_run:
         print("  dry run with the fake provider: the memory database is not used")
@@ -101,12 +106,13 @@ def cmd_translate(args) -> int:
     def progress(page, provider, done, total):
         print(f"  page {page:>3} by {provider:<7} ({done}/{total} done)", flush=True)
 
-    print(f"Translating {args.input} with {', '.join(map(repr, providers))} ...")
+    print(f"Translating {args.input} with {', '.join(map(repr, providers))} ..."
+          + (f" (escalating to {', '.join(map(repr, escalate.values()))})" if escalate else ""))
     try:
         r = translate_document(args.input, args.output, providers, workers=args.workers,
                                block_pages=args.block_pages, page_chars=args.page_chars, notes=args.notes,
                                store=store, glossary=glossary, max_pages=args.max_pages,
-                               on_page_done=progress)
+                               on_page_done=progress, escalate=escalate)
     except KeyboardInterrupt:
         print("\nStopped. Finished pages are saved - run the same command again to continue.")
         return 130
@@ -120,11 +126,13 @@ def cmd_translate(args) -> int:
         for name, message in r.failed.items():
             print(f"  {name} dropped out: {message[:150]}")
     prices, total = load_prices(), 0.0
-    for p in providers:
+    for p in [*providers, *escalate.values()]:
         u = p.usage
         if not u.requests:
             continue
-        line = (f"  {p!r}: {r.pages_by_provider.get(p.name, 0)} pages, {u.requests} requests, "
+        done = (f"{r.escalated.get(repr(p), 0)} paragraphs escalated" if p in escalate.values()
+                else f"{r.pages_by_provider.get(p.name, 0)} pages")
+        line = (f"  {p!r}: {done}, {u.requests} requests, "
                 f"tokens in/out {u.input_tokens}/{u.output_tokens} (thinking {u.reasoning_tokens})")
         if p.model in prices:
             total += cost(u, prices[p.model])
@@ -237,6 +245,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--min-count", type=int, default=3, help="how often a term must appear (default 3)")
     p.add_argument("--weight", action="append", metavar="PROVIDER=NUMBER",
                    help="vote weight, e.g. --weight claude=1.5 (default 1 each)")
+    p.add_argument("--escalate", action="append", metavar="PROVIDER=MODEL",
+                   help="paragraphs from PROVIDER still bad after retries go once to MODEL, "
+                        "e.g. --escalate claude=claude-sonnet-5-5 (repeatable)")
     p.add_argument("--db", default="tezau.db", help="memory database file")
     p.add_argument("--no-memory", action="store_true", help="don't reuse or save translations (the glossary is still used)")
     p.add_argument("--no-glossary", action="store_true", help="don't give the models the agreed terms (for experiments)")

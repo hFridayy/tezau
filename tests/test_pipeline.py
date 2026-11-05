@@ -110,3 +110,32 @@ def test_voting_and_glossary_reach_the_prompt(make_docx, make_provider, tmp_path
     translate_document(make_docx(PARAGRAPHS[:3]), str(tmp_path / "out.docx"), [p],
                        glossary=Glossary.from_store(store))
     assert "жеткізу шарты" in prompts[0]  # the agreed term was sent with the page
+
+
+RUSSIAN = "После обновления любого правила система должна пересчитать график."
+KAZAKH = "Кез келген ереже жаңартылғаннан кейін жүйе кестені қайта есептеуі тиіс."
+
+
+def test_still_bad_paragraphs_escalate_to_the_stronger_model(make_docx, make_provider, tmp_path):
+    out = str(tmp_path / "out.docx")
+    weak = make_provider("a", translate=lambda text: text)  # always leaves the Russian
+    strong = make_provider("a", translate=lambda text: KAZAKH)
+    r = translate_document(make_docx([RUSSIAN, "Договор поставки."]), out, [weak], escalate={"a": strong})
+    assert texts(out)[0] == KAZAKH
+    assert r.escalated == {repr(strong): 1}
+    assert [list(p.values()) for p in strong.pages_seen] == [[RUSSIAN]]  # only the bad paragraph
+
+
+def test_no_escalation_when_the_first_answer_is_fine(make_docx, make_provider, tmp_path):
+    out = str(tmp_path / "out.docx")
+    strong = make_provider("a")
+    r = translate_document(make_docx([RUSSIAN]), out, [make_provider("a")], escalate={"a": strong})
+    assert strong.usage.requests == 0 and r.escalated == {repr(strong): 0}
+
+
+def test_escalation_keeps_the_first_answer_if_the_stronger_is_no_better(make_docx, make_provider, tmp_path):
+    out = str(tmp_path / "out.docx")
+    weak = make_provider("a", translate=lambda text: text)
+    strong = make_provider("a", translate=lambda text: text)
+    r = translate_document(make_docx([RUSSIAN]), out, [weak], escalate={"a": strong})
+    assert texts(out) == [RUSSIAN] and r.escalated == {repr(strong): 0}

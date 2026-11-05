@@ -194,17 +194,37 @@ def parse_json_object(text: str) -> dict:
 class PageTranslator:
     """Translates pages one after another, remembering the end of the previous page."""
 
-    def __init__(self, provider: Provider, source: str, target: str, notes: str = "", glossary=None):
+    def __init__(self, provider: Provider, source: str, target: str, notes: str = "", glossary=None,
+                 escalate: Provider = None):
         self.provider = provider
         self.glossary = glossary
+        self.escalate = escalate  # a stronger model for paragraphs that are still bad after retries
+        self.escalated = 0        # how many paragraphs it fixed
         self.source, self.target = source, target
+        self.notes = notes
         self.system = SYSTEM_PROMPT.format(source=source, target=target)
         if notes:
             self.system += f"\nAdditional instructions: {notes}"
         self.context = ""
 
-    def translate(self, texts: list, _depth: int = 0) -> list:
-        """Translate a list of paragraphs; always returns a list of the same length."""
+    def translate(self, texts: list) -> list:
+        """Translate a list of paragraphs; always returns a list of the same length.
+        Paragraphs that still look bad after all retries go once to the escalation model, if any."""
+        context = self.context
+        result = self._translate(texts)
+        bad = [i for i, (s, t) in enumerate(zip(texts, result)) if is_bad(s, t)]
+        if bad and self.escalate:
+            log.warning("%d paragraphs still bad from %r, escalating to %r", len(bad), self.provider, self.escalate)
+            strong = PageTranslator(self.escalate, self.source, self.target, self.notes, self.glossary)
+            strong.context = context
+            for i, fixed in zip(bad, strong._translate([texts[i] for i in bad], _depth=2)):
+                if not is_bad(texts[i], fixed):  # keep the first answer if the stronger one is no better
+                    result[i] = fixed
+                    self.escalated += 1
+            self.context = "\n".join(result)[-CONTEXT_CHARS:]
+        return result
+
+    def _translate(self, texts: list, _depth: int = 0) -> list:
         payload = {str(i + 1): t for i, t in enumerate(texts)}
         user = ""
         if self.context:
@@ -225,7 +245,7 @@ class PageTranslator:
                     if bad and _depth < 2:  # translate only the bad paragraphs again
                         log.warning("%d of %d paragraphs came back untranslated or broken, translating them again",
                                     len(bad), len(texts))
-                        for i, fixed in zip(bad, self.translate([texts[i] for i in bad], _depth + 1)):
+                        for i, fixed in zip(bad, self._translate([texts[i] for i in bad], _depth + 1)):
                             result[i] = fixed
                     elif bad:
                         log.warning("%d paragraphs still look untranslated after retries", len(bad))
@@ -243,7 +263,7 @@ class PageTranslator:
                 texts[0], json_mode=False).strip()
             return [repair(texts[0], answer) if answer else texts[0]]
         half = len(texts) // 2  # smaller requests fail less often
-        return self.translate(texts[:half], _depth) + self.translate(texts[half:], _depth)
+        return self._translate(texts[:half], _depth) + self._translate(texts[half:], _depth)
 
 
 
@@ -313,6 +333,7 @@ class Result:
     pages_by_provider: dict  # provider name -> number of pages it translated in this run
     failed: dict           # provider name -> error message, for providers that dropped out
     from_memory: int = 0   # paragraphs reused from the translation memory (no API cost)
+    escalated: dict = None  # escalation model (repr) -> paragraphs it fixed
 
 
 def make_blocks(page_numbers: list, block_pages: int) -> list:
@@ -324,7 +345,8 @@ def make_blocks(page_numbers: list, block_pages: int) -> list:
 def translate_document(input_path: str, output_path: str, providers, *,
                        workers: int = 1, block_pages: int = 5, page_chars: int = 2500,
                        notes: str = "", source: str = "Russian", target: str = "Kazakh (Cyrillic script)",
-                       store=None, glossary=None, max_pages: int = None, on_page_done=None) -> Result:
+                       store=None, glossary=None, max_pages: int = None, on_page_done=None,
+                       escalate: dict = None) -> Result:
     """Translate a .docx with one or several providers sharing the work.
 
     The pages are cut into blocks of `block_pages` and put in a queue. Every provider runs
@@ -337,6 +359,8 @@ def translate_document(input_path: str, output_path: str, providers, *,
     store: a memory.Store - paragraphs it already knows are reused for free, new ones are added.
     glossary: a glossary.Glossary - every page gets the agreed terms that appear on it.
     on_page_done(page_number, provider_name, pages_done, pages_total) is called after each page.
+    escalate: provider name -> a stronger Provider; paragraphs from that provider that are still
+              bad after the usual retries are translated once more by the stronger one.
     """
     if isinstance(providers, Provider):
         providers = [providers]
@@ -364,9 +388,12 @@ def translate_document(input_path: str, output_path: str, providers, *,
     lock = threading.Lock()
     failed = {}                      # provider name -> error message
     pages_by = {p.name: 0 for p in providers}
+    escalate = escalate or {}
+    escalated = {repr(e): 0 for e in escalate.values()}
 
     def translate_block(provider, block):
-        translator = PageTranslator(provider, source, target, notes, glossary)
+        strong = escalate.get(provider.name)
+        translator = PageTranslator(provider, source, target, notes, glossary, escalate=strong)
         previous = checkpoint.done.get(block[0] - 1)
         if previous:  # the page before this block is done: use it as context
             translator.context = "\n".join(previous)[-CONTEXT_CHARS:]
@@ -379,6 +406,9 @@ def translate_document(input_path: str, output_path: str, providers, *,
             checkpoint.save(i, translator.translate([piece.text for piece in pages[i - 1]]), provider.name)
             with lock:
                 pages_by[provider.name] += 1
+                if strong:
+                    escalated[repr(strong)] += translator.escalated
+            translator.escalated = 0
             if on_page_done:
                 on_page_done(i, provider.name, len(checkpoint.done), len(pages))
 
@@ -445,5 +475,6 @@ def translate_document(input_path: str, output_path: str, providers, *,
             set_paragraph_text(p, translated[key])
     doc.save(output_path)
     checkpoint.remove()
+    usage = {repr(p): p.usage for p in [*providers, *escalate.values()]}
     return Result(output_path, len(paragraphs), len(pages), time.monotonic() - started,
-                  {repr(p): p.usage for p in providers}, pages_by, failed, len(cached))
+                  usage, pages_by, failed, len(cached), escalated)
