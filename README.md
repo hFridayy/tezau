@@ -67,7 +67,7 @@ sits on top through MCP, where Claude orchestrates the tools.
 ## Quick start
 
 ```bash
-git clone https://github.com/YOUR_NAME/tezau && cd tezau
+git clone https://github.com/hFridayy/tezau && cd tezau
 python -m venv venv && source venv/bin/activate
 pip install -e ".[all]"
 cp .env.example .env        # add GEMINI_API_KEY (and optionally ANTHROPIC_API_KEY, OPENAI_API_KEY)
