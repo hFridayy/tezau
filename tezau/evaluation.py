@@ -17,9 +17,10 @@ import statistics
 from collections import Counter, defaultdict
 from datetime import datetime
 
-from .docx_io import iter_paragraphs, needs_translation, normalize, open_document
+from .docx_io import iter_paragraphs, normalize, open_document
 from .engine import NOTES, detect_problems, looks_untranslated, parse_json_object
 from .glossary import KAZAKH_PLURAL, Glossary
+from .languages import RUSSIAN, get_language
 
 RESULTS_DIR = "results"
 NUMBER = re.compile(r"\d+(?:[.,]\d+)*")
@@ -85,33 +86,33 @@ def bootstrap_ci(hyps: list, refs: list, metric, rounds: int = 1000, seed: int =
 
 CHECKS = {
     "empty": "translation is missing",
-    "untranslated": "still Russian (unchanged, or a long text without any Kazakh-only letter)",
-    "half_translated": "Russian sentence with only some words in Kazakh",
+    "untranslated": "still in the source language (or a long text without any Kazakh-only letter)",
+    "half_translated": "source-language sentence with only some words in Kazakh",
     "json_leak": "source and translation glued together ('…\": \"…')",
     "mixed_script": "a word mixes Latin and Cyrillic letters (e.g. a Latin 'e' inside a Kazakh word)",
-    "unchanged": "note, not an error: short line the same as in Russian (usually a loanword like «Студент»)",
+    "unchanged": "note, not an error: short line the same as in the source (usually a loanword or a name)",
     "numbers_changed": "numbers differ from the source (fine if a number was written out in words)",
     "length_suspicious": "translation is under half or over double the source length",
 }
 
-JUDGE_PROMPT = """You are an expert Russian-Kazakh translation reviewer.
-You receive a JSON list of items with "id", "source" (Russian) and "translation" (Kazakh).
+JUDGE_PROMPT = """You are an expert {source}-Kazakh translation reviewer.
+You receive a JSON list of items with "id", "source" ({source}) and "translation" (Kazakh).
 For each item return "accuracy" 1-5 (5 = meaning fully kept), "fluency" 1-5 (5 = natural Kazakh) and
-"errors": a list of {"type": mistranslation|omission|addition|grammar|terminology|untranslated|other,
-"severity": minor|major|critical, "span": the problematic Kazakh words}.
-Be strict and specific. Return ONLY a JSON object: {"results": [{"id": ..., "accuracy": ..., "fluency": ..., "errors": [...]}]}"""
+"errors": a list of {{"type": mistranslation|omission|addition|grammar|terminology|untranslated|other,
+"severity": minor|major|critical, "span": the problematic Kazakh words}}.
+Be strict and specific. Return ONLY a JSON object: {{"results": [{{"id": ..., "accuracy": ..., "fluency": ..., "errors": [...]}}]}}"""
 
 MQM_WEIGHTS = {"minor": 1, "major": 5, "critical": 10}  # standard MQM severity weights
 
 
-def judge(provider, items: list, batch: int = 8) -> dict:
+def judge(provider, items: list, batch: int = 8, lang=RUSSIAN) -> dict:
     """AI judge with MQM-style error annotation. Use a different provider than the translator:
     models tend to rate their own output higher (self-preference bias)."""
-    results = {}
+    results, prompt = {}, JUDGE_PROMPT.format(source=get_language(lang).name)
     for i in range(0, len(items), batch):
         chunk = items[i:i + batch]
         try:
-            data = parse_json_object(provider.complete(JUDGE_PROMPT, json.dumps(chunk, ensure_ascii=False)))
+            data = parse_json_object(provider.complete(prompt, json.dumps(chunk, ensure_ascii=False)))
             for r in data.get("results", []):
                 results[str(r.get("id"))] = r
         except ValueError:
@@ -134,15 +135,16 @@ def judge(provider, items: list, batch: int = 8) -> dict:
 
 
 def run_check(source: str, translation: str, judge_provider=None, sample: int = 30, seed: int = 42,
-              store=None) -> str:
+              store=None, lang=RUSSIAN) -> str:
+    lang = get_language(lang)
     src, tgt = doc_paragraphs(source), doc_paragraphs(translation)
-    pairs = [(i, src[i], tgt[j]) for i, j in align(src, tgt) if needs_translation(src[i])]
+    pairs = [(i, src[i], tgt[j]) for i, j in align(src, tgt) if lang.needs_translation(src[i])]
     flags = defaultdict(list)
     for i, s, t in pairs:
         if not t:
             flags["empty"].append(i)
             continue
-        for reason in detect_problems(s, t):
+        for reason in detect_problems(s, t, lang):
             flags[reason].append(i)
         if sorted(NUMBER.findall(s)) != sorted(NUMBER.findall(t)):
             flags["numbers_changed"].append(i)
@@ -174,7 +176,7 @@ def run_check(source: str, translation: str, judge_provider=None, sample: int = 
     if judge_provider:
         candidates = [(i, s, t) for i, s, t in pairs if len(s) > 40 and t]
         chosen = random.Random(seed).sample(candidates, min(sample, len(candidates)))
-        j = judge(judge_provider, [{"id": i, "source": s, "translation": t} for i, s, t in chosen])
+        j = judge(judge_provider, [{"id": i, "source": s, "translation": t} for i, s, t in chosen], lang=lang)
         report["judge"] = {k: v for k, v in j.items() if k != "serious"}
         if j.get("judged"):
             md += ["", "## AI judge", "",
@@ -186,17 +188,13 @@ def run_check(source: str, translation: str, judge_provider=None, sample: int = 
 
     if flags["unchanged"]:  # each distinct line once, most frequent first
         same = Counter(by_index[i][1] for i in flags["unchanged"])
-        md += ["", f"## Same as in Russian ({len(same)} distinct lines) - confirm once, usually loanwords", ""]
-        md += [f"- {text} ×{n}" for text, n in same.most_common()]
-    if flags["unchanged"]:  # each distinct line once, most frequent first
-        same = Counter(by_index[i][1] for i in flags["unchanged"])
-        md += ["", f"## Same as in Russian ({len(same)} distinct lines) - confirm once, usually loanwords", ""]
+        md += ["", f"## Same as in {lang.name} ({len(same)} distinct lines) - confirm once, usually loanwords", ""]
         md += [f"- {text} ×{n}" for text, n in same.most_common()]
     md += ["", "## Flagged paragraphs (first 40) - start your review here", ""]
     for i in flagged[:40]:
         s, t = by_index[i]
         reasons = ", ".join(k for k in CHECKS if i in flags[k])
-        md += [f"**#{i}** ({reasons})", f"- RU: {short(s)}", f"- KK: {short(t)}", ""]
+        md += [f"**#{i}** ({reasons})", f"- {lang.code.upper()}: {short(s)}", f"- KK: {short(t)}", ""]
     path = save_report("check", report, md)
     shown = 7 + len(CHECKS) + (3 + len(report["by_model"]) if store else 0)
     return "\n".join(md[:shown]) + (
@@ -216,7 +214,7 @@ def first_pages_cutoff(paragraphs: list, pages: float, page_chars: int = 2500) -
 
 
 def run_post_edit(machine: str, edited: str, pages: float = None, minutes: float = None,
-                  source: str = None, store=None) -> str:
+                  source: str = None, store=None, lang=RUSSIAN) -> str:
     """How much did the human change? Optionally save the edited paragraphs to memory as human edits.
     pages: compare only the first N pages - the part you actually reviewed."""
     mt, pe = doc_paragraphs(machine), doc_paragraphs(edited)
@@ -252,7 +250,7 @@ def run_post_edit(machine: str, edited: str, pages: float = None, minutes: float
         known = store.tm_providers([src[i] for i, _ in pairs if i < len(src)])
         saved = []
         for i, j in pairs:
-            if i < len(src) and needs_translation(src[i]):
+            if i < len(src) and get_language(lang).needs_translation(src[i]):
                 # changed by the editor -> written by "human"; confirmed unchanged -> keeps the model's name
                 who = "human" if mt[i] != pe[j] else known.get(src[i], ("", "human"))[1]
                 saved.append((src[i], pe[j], who))
@@ -270,13 +268,14 @@ def _kazakh_roots(term: str) -> list:
     return [w[:max(4, len(w) - 2)] if len(w) >= 5 else (w[:-1] if len(w) == 4 else w) for w in words]
 
 
-def run_consistency(source: str, translation: str, store, pages: float = None) -> str:
+def run_consistency(source: str, translation: str, store, pages: float = None, lang=RUSSIAN) -> str:
     """For each agreed term: in how many paragraphs that contain it was the agreed translation used?
     pages: only the first N pages (e.g. when only those were translated in an experiment)."""
     terms = {s: t for s, (t, status) in store.terms().items() if status in ("agreed", "human", "single")}
     if not terms:
         return "No agreed terms in the database. Run translate with --vote-terms first."
-    glossary = Glossary(terms)
+    lang = get_language(lang)
+    glossary = Glossary(terms, lang)
     src, tgt = doc_paragraphs(source), doc_paragraphs(translation)
     providers = store.tm_providers([src[i] for i, _ in align(src, tgt)])
     cutoff = first_pages_cutoff(src, pages) if pages else len(src)
@@ -284,9 +283,9 @@ def run_consistency(source: str, translation: str, store, pages: float = None) -
     per_provider = defaultdict(lambda: [0, 0])
     skipped = 0
     for i, j in align(src, tgt):
-        if not needs_translation(src[i]) or i >= cutoff:
+        if not lang.needs_translation(src[i]) or i >= cutoff:
             continue
-        if not tgt[j] or looks_untranslated(src[i], tgt[j]):  # still Russian: not a terminology question
+        if not tgt[j] or looks_untranslated(src[i], tgt[j], lang):  # still untranslated: not a terminology question
             skipped += 1
             continue
         words = tgt[j].lower().split()
@@ -304,7 +303,7 @@ def run_consistency(source: str, translation: str, store, pages: float = None) -
     md = [f"# Term consistency: {translation}", "",
           f"- Agreed terms: **{len(terms)}**, found in the source **{total}** times",
           f"- Agreed translation used: **{100 * total_used / max(total, 1):.1f}%**",
-          f"- Paragraphs skipped because they are still in Russian: {skipped}", "",
+          f"- Paragraphs skipped because they are still in {lang.name}: {skipped}", "",
           "| Model | Term occurrences | Agreed term used |", "|---|---|---|"]
     md += [f"| {who} | {n} | {100 * u / n:.1f}% |" for who, (u, n) in sorted(per_provider.items())]
     md += ["", "## Least consistent terms", "", "| Term | Agreed translation | Used | Occurrences |", "|---|---|---|---|"]

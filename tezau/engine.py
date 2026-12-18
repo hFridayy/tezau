@@ -19,8 +19,9 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 
-from .docx_io import iter_paragraphs, needs_translation, normalize, open_document, set_paragraph_text
+from .docx_io import iter_paragraphs, normalize, open_document, set_paragraph_text
 from .glossary import fix_lookalikes
+from .languages import RUSSIAN, get_language
 from .providers import Provider, ProviderError
 
 log = logging.getLogger(__name__)
@@ -38,72 +39,68 @@ Rules:
 - No comments, no explanations, no markdown - only the JSON object."""
 
 CONTEXT_CHARS = 800  # how much of the previous page to show the model
+TARGET = "Kazakh (Cyrillic script)"
 
 # Letters that exist in Kazakh but not in Russian. A Kazakh sentence of 8+ words almost
-# always contains one of them; a Russian sentence never does.
+# always contains one of them; a Russian (or English) sentence never does.
 KAZAKH_ONLY = set("әғқңөұүһіӘҒҚҢӨҰҮҺІ")
 
 
-def looks_untranslated(source: str, translation: str) -> bool:
-    """True if the model most likely returned the text still in Russian."""
+def looks_untranslated(source: str, translation: str, lang=RUSSIAN) -> bool:
+    """True if the model most likely returned the text still in the source language
+    (or in Russian instead of Kazakh: a long text without any Kazakh-only letter)."""
     src, out = normalize(source), normalize(translation)
-    if out == src and len(src.split()) >= 3:
+    if get_language(lang).left_in_source(src, out):
         return True
     return len(out.split()) >= 8 and not KAZAKH_ONLY.intersection(out)
 
 
-# Short Russian words that do not exist in Kazakh: two of them outside «quotes» = Russian left in the text.
-RUSSIAN_FUNCTION_WORDS = set("""и в на для по как что при с из к до или его их если после только также
-должен должна должно должны является являются который которая которые которых чтобы""".split())
 QUOTED = re.compile(r"«[^»]*»|\"[^\"]*\"|“[^”]*”")
 LETTER_WORD = re.compile(r"[^\W\d_]+(?:-[^\W\d_]+)*")
 # a word mixing Cyrillic with Latin letters (including accented ones like ą, é)
 MIXED_SCRIPT_WORD = re.compile(r"\b(?=\w*[А-Яа-яЁёӘәҒғҚқҢңӨөҰұҮүҺһІі])(?=\w*[A-Za-z\u00C0-\u024F])\w+\b")
 JSON_LEAK = re.compile(r'"\s*:\s*"')
-# Russian grammatical endings that Kazakh words (and shared loanwords like "принтер") do not have
-RUSSIAN_ENDINGS = ("ого", "его", "ому", "ему", "ыми", "ими", "ых", "их", "ется", "ются", "ается", "яется",
-                   "ует", "ание", "ения", "ение", "ости", "ость", "ией", "ями", "ами", "ую", "ая", "яя",
-                   "ое", "ые", "ий", "ый", "ой")
 FAKE_MARKER = "[қаз] "  # what the fake provider puts in front of its "translations"
 
 
-def detect_problems(source: str, translation: str) -> list:
+def detect_problems(source: str, translation: str, lang=RUSSIAN) -> list:
     """Reasons why a translation is not acceptable (empty list = fine):
-    untranslated, half_translated, json_leak, mixed_script, unchanged (a short line left as in Russian)."""
+    untranslated, half_translated, json_leak, mixed_script, unchanged (a short line left as in the source)."""
+    lang = get_language(lang)
     src, out = normalize(source), normalize(translation)
     if out.startswith(FAKE_MARKER):  # output of the fake provider (dry runs, tests)
         return []
-    if looks_untranslated(src, out):
+    if looks_untranslated(src, out, lang):
         return ["untranslated"]
     reasons = []
     if JSON_LEAK.search(out) and not JSON_LEAK.search(src):
         reasons.append("json_leak")
     if MIXED_SCRIPT_WORD.search(out):
         reasons.append("mixed_script")
-    words = [w.lower() for w in LETTER_WORD.findall(QUOTED.sub(" ", out))]
+    original = LETTER_WORD.findall(QUOTED.sub(" ", out))  # original case: tells names from ordinary words
+    words = [w.lower() for w in original]
     source_words = {w.lower() for w in LETTER_WORD.findall(QUOTED.sub(" ", src)) if len(w) >= 3}
-    function_words = sum(1 for w in words if w in RUSSIAN_FUNCTION_WORDS)
-    # longest stretch of Cyrillic words copied unchanged from the Russian source, counted only
-    # if it contains a typically Russian ending (shared loanwords and Latin names are fine)
+    function_words = sum(1 for w in words if w in lang.function_words)
+    # longest stretch of words copied unchanged from the source, counted only if it contains
+    # a telltale source-language word (shared loanwords and names are fine)
     run = longest_copied = 0
-    russian_in_run = False
-    for w in words:
+    telltale_in_run = False
+    for w, w_original in zip(words, original):
         if len(w) < 3:  # short words ('о', 'в', 'с') neither count nor break the stretch
             continue
-        copied = (w in source_words and not KAZAKH_ONLY.intersection(w)
-                  and re.search(r"[а-яё]", w) is not None)
+        copied = w in source_words and lang.is_source_word(w)
         run = run + 1 if copied else 0
-        russian_in_run = (russian_in_run and copied) or (copied and w.endswith(RUSSIAN_ENDINGS))
-        if russian_in_run:
+        telltale_in_run = (telltale_in_run and copied) or (copied and lang.telltale(w_original))
+        if telltale_in_run:
             longest_copied = max(longest_copied, run)
     if len(words) >= 5 and (function_words >= 2 or longest_copied >= 3):
         reasons.append("half_translated")
     elif len(words) < 5:  # short lines: list items, headings, table cells
-        copied = [w for w in words if len(w) >= 4 and w in source_words
-                  and not KAZAKH_ONLY.intersection(w) and re.search(r"[а-яё]", w)]
+        copied = [w0 for w, w0 in zip(words, original)
+                  if len(w) >= 4 and w in source_words and lang.is_source_word(w)]
         if out == src and copied:
-            reasons.append("unchanged")
-        elif copied and (function_words >= 1 or any(len(w) >= 5 and w.endswith(RUSSIAN_ENDINGS) for w in copied)):
+            reasons.append("unchanged" if lang.unchanged_is_note(copied) else "untranslated")
+        elif copied and (function_words >= 1 or any(len(w) >= 5 and lang.telltale(w) for w in copied)):
             reasons.append("half_translated")
     return reasons
 
@@ -111,17 +108,9 @@ def detect_problems(source: str, translation: str) -> list:
 NOTES = {"unchanged"}  # worth a look, but not an error: usually a correct loanword
 
 
-def is_bad(source: str, translation: str) -> bool:
+def is_bad(source: str, translation: str, lang=RUSSIAN) -> bool:
     """True if the translation has a real problem (notes like 'unchanged' do not count)."""
-    return any(r not in NOTES for r in detect_problems(source, translation))
-
-
-NOTES = {"unchanged"}  # worth a look, but not an error: usually a correct loanword
-
-
-def is_bad(source: str, translation: str) -> bool:
-    """True if the translation has a real problem (notes like 'unchanged' do not count)."""
-    return any(r not in NOTES for r in detect_problems(source, translation))
+    return any(r not in NOTES for r in detect_problems(source, translation, lang))
 
 
 def repair(source: str, translation: str) -> str:
@@ -194,17 +183,38 @@ def parse_json_object(text: str) -> dict:
 class PageTranslator:
     """Translates pages one after another, remembering the end of the previous page."""
 
-    def __init__(self, provider: Provider, source: str, target: str, notes: str = "", glossary=None):
+    def __init__(self, provider: Provider, lang=RUSSIAN, notes: str = "", glossary=None,
+                 escalate: Provider = None):
         self.provider = provider
         self.glossary = glossary
-        self.source, self.target = source, target
-        self.system = SYSTEM_PROMPT.format(source=source, target=target)
+        self.escalate = escalate  # a stronger model for paragraphs that are still bad after retries
+        self.escalated = 0        # how many paragraphs it fixed
+        self.lang = get_language(lang)
+        self.source, self.target = self.lang.name, TARGET
+        self.notes = notes
+        self.system = SYSTEM_PROMPT.format(source=self.source, target=self.target)
         if notes:
             self.system += f"\nAdditional instructions: {notes}"
         self.context = ""
 
-    def translate(self, texts: list, _depth: int = 0) -> list:
-        """Translate a list of paragraphs; always returns a list of the same length."""
+    def translate(self, texts: list) -> list:
+        """Translate a list of paragraphs; always returns a list of the same length.
+        Paragraphs that still look bad after all retries go once to the escalation model, if any."""
+        context = self.context
+        result = self._translate(texts)
+        bad = [i for i, (s, t) in enumerate(zip(texts, result)) if is_bad(s, t, self.lang)]
+        if bad and self.escalate:
+            log.warning("%d paragraphs still bad from %r, escalating to %r", len(bad), self.provider, self.escalate)
+            strong = PageTranslator(self.escalate, self.lang, self.notes, self.glossary)
+            strong.context = context
+            for i, fixed in zip(bad, strong._translate([texts[i] for i in bad], _depth=2)):
+                if not is_bad(texts[i], fixed, self.lang):  # keep the first answer if the stronger one is no better
+                    result[i] = fixed
+                    self.escalated += 1
+            self.context = "\n".join(result)[-CONTEXT_CHARS:]
+        return result
+
+    def _translate(self, texts: list, _depth: int = 0) -> list:
         payload = {str(i + 1): t for i, t in enumerate(texts)}
         user = ""
         if self.context:
@@ -221,11 +231,11 @@ class PageTranslator:
                 data = parse_json_object(self.provider.complete(self.system, user))
                 result = [repair(texts[i], str(data[key])) for i, key in enumerate(payload)]
                 if all(result):
-                    bad = [i for i, (s, t) in enumerate(zip(texts, result)) if detect_problems(s, t)]
+                    bad = [i for i, (s, t) in enumerate(zip(texts, result)) if detect_problems(s, t, self.lang)]
                     if bad and _depth < 2:  # translate only the bad paragraphs again
                         log.warning("%d of %d paragraphs came back untranslated or broken, translating them again",
                                     len(bad), len(texts))
-                        for i, fixed in zip(bad, self.translate([texts[i] for i in bad], _depth + 1)):
+                        for i, fixed in zip(bad, self._translate([texts[i] for i in bad], _depth + 1)):
                             result[i] = fixed
                     elif bad:
                         log.warning("%d paragraphs still look untranslated after retries", len(bad))
@@ -243,7 +253,7 @@ class PageTranslator:
                 texts[0], json_mode=False).strip()
             return [repair(texts[0], answer) if answer else texts[0]]
         half = len(texts) // 2  # smaller requests fail less often
-        return self.translate(texts[:half], _depth) + self.translate(texts[half:], _depth)
+        return self._translate(texts[:half], _depth) + self._translate(texts[half:], _depth)
 
 
 
@@ -313,6 +323,7 @@ class Result:
     pages_by_provider: dict  # provider name -> number of pages it translated in this run
     failed: dict           # provider name -> error message, for providers that dropped out
     from_memory: int = 0   # paragraphs reused from the translation memory (no API cost)
+    escalated: dict = None  # escalation model (repr) -> paragraphs it fixed
 
 
 def make_blocks(page_numbers: list, block_pages: int) -> list:
@@ -323,8 +334,8 @@ def make_blocks(page_numbers: list, block_pages: int) -> list:
 
 def translate_document(input_path: str, output_path: str, providers, *,
                        workers: int = 1, block_pages: int = 5, page_chars: int = 2500,
-                       notes: str = "", source: str = "Russian", target: str = "Kazakh (Cyrillic script)",
-                       store=None, glossary=None, max_pages: int = None, on_page_done=None) -> Result:
+                       notes: str = "", lang=RUSSIAN, store=None, glossary=None, max_pages: int = None, on_page_done=None,
+                       escalate: dict = None) -> Result:
     """Translate a .docx with one or several providers sharing the work.
 
     The pages are cut into blocks of `block_pages` and put in a queue. Every provider runs
@@ -337,24 +348,28 @@ def translate_document(input_path: str, output_path: str, providers, *,
     store: a memory.Store - paragraphs it already knows are reused for free, new ones are added.
     glossary: a glossary.Glossary - every page gets the agreed terms that appear on it.
     on_page_done(page_number, provider_name, pages_done, pages_total) is called after each page.
+    escalate: provider name -> a stronger Provider; paragraphs from that provider that are still
+              bad after the usual retries are translated once more by the stronger one.
+    lang: the source language ("ru", "en" or a languages.SourceLanguage); the target is always Kazakh.
     """
+    lang = get_language(lang)
     if isinstance(providers, Provider):
         providers = [providers]
     started = time.monotonic()
 
     # 1. read
     doc = open_document(input_path)
-    paragraphs = [p for p in iter_paragraphs(doc) if needs_translation(p.text)]
+    paragraphs = [p for p in iter_paragraphs(doc) if lang.needs_translation(p.text)]
     unique = list(dict.fromkeys(normalize(p.text) for p in paragraphs))  # O(n), keeps order
 
     # 2. reuse the translation memory, split the rest into pages
     cached = store.tm_get_many(unique) if store else {}
-    cached = {s: t for s, t in cached.items() if not is_bad(s, t)}  # don't reuse bad answers
+    cached = {s: t for s, t in cached.items() if not is_bad(s, t, lang)}  # don't reuse bad answers
     todo = [text for text in unique if text not in cached]
     pages = make_pages(todo, page_chars)
     if max_pages:
         pages = pages[:max_pages]
-    checkpoint = Checkpoint(output_path + ".progress.jsonl", fingerprint(pages, source, target))
+    checkpoint = Checkpoint(output_path + ".progress.jsonl", fingerprint(pages, lang.name, TARGET))
     log.info("%d paragraphs (%d unique, %d from memory) -> %d pages; providers: %s, %d worker(s) each",
              len(paragraphs), len(unique), len(cached), len(pages),
              ", ".join(map(repr, providers)), workers)
@@ -364,9 +379,12 @@ def translate_document(input_path: str, output_path: str, providers, *,
     lock = threading.Lock()
     failed = {}                      # provider name -> error message
     pages_by = {p.name: 0 for p in providers}
+    escalate = escalate or {}
+    escalated = {repr(e): 0 for e in escalate.values()}
 
     def translate_block(provider, block):
-        translator = PageTranslator(provider, source, target, notes, glossary)
+        strong = escalate.get(provider.name)
+        translator = PageTranslator(provider, lang, notes, glossary, escalate=strong)
         previous = checkpoint.done.get(block[0] - 1)
         if previous:  # the page before this block is done: use it as context
             translator.context = "\n".join(previous)[-CONTEXT_CHARS:]
@@ -379,6 +397,9 @@ def translate_document(input_path: str, output_path: str, providers, *,
             checkpoint.save(i, translator.translate([piece.text for piece in pages[i - 1]]), provider.name)
             with lock:
                 pages_by[provider.name] += 1
+                if strong:
+                    escalated[repr(strong)] += translator.escalated
+            translator.escalated = 0
             if on_page_done:
                 on_page_done(i, provider.name, len(checkpoint.done), len(pages))
 
@@ -445,5 +466,6 @@ def translate_document(input_path: str, output_path: str, providers, *,
             set_paragraph_text(p, translated[key])
     doc.save(output_path)
     checkpoint.remove()
+    usage = {repr(p): p.usage for p in [*providers, *escalate.values()]}
     return Result(output_path, len(paragraphs), len(pages), time.monotonic() - started,
-                  {repr(p): p.usage for p in providers}, pages_by, failed, len(cached))
+                  usage, pages_by, failed, len(cached), escalated)

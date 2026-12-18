@@ -1,6 +1,6 @@
 # tezau
 
-**Translate 75+ page Word documents from Russian to Kazakh in minutes, for under $1, with terminology that stays consistent.**
+**Translate 75+ page Word documents from Russian or English to Kazakh in minutes, for under $1, with terminology that stays consistent.**
 
 [![tests](https://github.com/hFridayy/tezau/actions/workflows/tests.yml/badge.svg)](https://github.com/hFridayy/tezau/actions/workflows/tests.yml)
 ![python](https://img.shields.io/badge/python-3.10%2B-blue)
@@ -80,7 +80,15 @@ tezau translate document.docx document_kk.docx --providers gemini,claude,openai 
 tezau eval check document.docx document_kk.docx              # quality report
 tezau terms set "заявки" "өтінімдер"                          # your decision; models never change it
 tezau translate document.docx test.docx --providers fake     # free dry run, no keys
+tezau translate report_en.docx report_kk.docx                # English is detected; or --from en
+tezau terms set "request" "өтінім" --from en                 # English and Russian have separate glossaries
 ```
+
+**Source languages.** Russian and English. `translate`, `estimate` and `eval` detect the language from the
+document (more Cyrillic or more Latin letters); `--from ru` or `--from en` chooses it. Each source language has
+its own translation memory and glossary in the same database; `terms` commands use Russian unless given `--from en`.
+The results above were measured on Russian; English uses the same pipeline and checks (English left in the
+answer, half-translated sentences), adapted to English, but has not yet been measured on a real document.
 
 Gemini is the default: in our measurements it had the fewest problems and the best term consistency.
 
@@ -109,7 +117,7 @@ Setup for Claude Desktop on macOS and Windows/WSL: [docs/MCP.md](docs/MCP.md).
 - Only `.docx`. Convert `.doc`, `.odt` or Google Docs to `.docx` first; PDF is not supported.
 - A paragraph with mixed formatting (one bold word) takes the formatting of its first run.
 - One glossary entry per term: a word with several meanings in one document may get the wrong one.
-- Rule-based checks find text left in Russian, not wrong meanings. Meaning needs the AI judge and a human.
+- Rule-based checks find text left in Russian or English, not wrong meanings. Meaning needs the AI judge and a human.
 
 ## Privacy
 

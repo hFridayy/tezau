@@ -120,3 +120,19 @@ def test_windows_paths_become_wsl_paths(monkeypatch):
     monkeypatch.setattr(ms.os, "name", "posix")
     monkeypatch.setattr(ms.Path, "is_dir", lambda self: str(self) == "/mnt" or False)
     assert ms.resolve(r"C:\Users\Me\Docs\rusfile.docx", must_exist=False) == "/mnt/c/Users/Me/Docs/rusfile.docx"
+
+
+def test_english_text_and_terms():
+    result = call("translate_text", text="Supply contract.", providers="fake")
+    assert result["translation"] == "[қаз] Supply contract."
+    assert call("term_set", source="request", target="өтінім")["source_language"] == "English"
+    assert call("term_set", source="заявки", target="өтінімдер")["source_language"] == "Russian"
+    english = call("terms_list", source_language="en")
+    english = english if isinstance(english, list) else [english]
+    assert [t["source"] for t in english] == ["request"]
+
+    async def go():
+        async with Client(ms.server) as client:
+            return await client.read_resource("glossary://terms")
+    text = asyncio.run(go()).contents[0].text
+    assert "request -> өтінім" in text and "заявки -> өтінімдер" in text

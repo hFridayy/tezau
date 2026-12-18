@@ -1,7 +1,8 @@
 """MCP server: the translator as tools for Claude (Desktop, Claude Code) or any other MCP client.
 
   "How much would translating /home/me/rules.docx cost?"      -> estimate
-  "Translate it into Kazakh"                                  -> translate (runs in the background)
+  "Translate it into Kazakh"                                  -> translate (runs in the background;
+                                                                 Russian or English, detected)
   "How far along is it?"                                      -> job_status
   "Check the translation"                                     -> check
   "заявка should always be өтінім - remember that"            -> term_set
@@ -29,23 +30,24 @@ from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 
 from . import evaluation
-from .cli import cost, document_texts, load_prices
+from .cli import cost, document_language, document_texts, estimate_tokens, load_prices
 from .docx_io import normalize
-from .engine import CONTEXT_CHARS, PageTranslator, make_pages, translate_document
+from .engine import PageTranslator, make_pages, translate_document
 from .glossary import Glossary, extract_terms, vote_terms
+from .languages import detect, get_language
 from .memory import Store
 from .providers import KEY_ENV, PROVIDERS, ProviderError, get_provider
 
-SOURCE, TARGET = "Russian", "Kazakh (Cyrillic script)"
 DEFAULT_PROVIDER = "gemini"  # fewest problems and best term consistency in our measurements, free tier
 
 server = MCPServer(
     "tezau",
     instructions=(
-        "Translates Russian Word documents (.docx) into Kazakh page by page, keeping the formatting, "
+        "Translates Russian or English Word documents (.docx) into Kazakh page by page, keeping the formatting, "
         "with a local translation memory and an agreed glossary. Suggested flow: estimate -> translate -> "
         "poll job_status every 20-30 seconds until it is done -> check. File paths must be full paths. "
-        "Human glossary decisions (term_set) always win over the models."),
+        "Human glossary decisions (term_set) always win over the models. The source language is "
+        "detected from the document; pass source_language=\"ru\" or \"en\" to choose it."),
 )
 
 
@@ -172,6 +174,7 @@ class Job:
     input: str
     output: str
     providers: list
+    lang: object = None          # languages.SourceLanguage
     status: str = "starting"     # starting | voting on terms | translating | done | failed
     pages_done: int = 0
     pages_total: int = 0
@@ -187,25 +190,25 @@ JOBS_LOCK = threading.Lock()
 
 def run_job(job: Job, vote: bool, notes: str) -> None:
     dry_run = any(p.name == "fake" for p in job.providers)
-    store = None if dry_run else Store(db_path())
+    store = None if dry_run else Store(db_path(), job.lang.store_lang)
     try:
         decisions = []
         if store and vote:
             job.status = "voting on terms"
             known = store.terms()
-            terms = [t for t in extract_terms(document_texts(job.input))
+            terms = [t for t in extract_terms(document_texts(job.input, job.lang), lang=job.lang)
                      if t not in known]  # new terms only; human decisions are never re-voted
-            decisions = vote_terms(terms, job.providers, store=store)
-        glossary = Glossary.from_store(store) if store else None
+            decisions = vote_terms(terms, job.providers, store=store, source=job.lang.name)
+        glossary = Glossary.from_store(store, job.lang) if store else None
         job.status = "translating"
 
         def progress(page, provider, done, total):
             job.pages_done, job.pages_total = done, total
 
         r = translate_document(job.input, job.output, job.providers, store=store, glossary=glossary,
-                               notes=notes, on_page_done=progress)
+                               notes=notes, on_page_done=progress, lang=job.lang)
         job.result = {
-            "output": r.output, "paragraphs": r.paragraphs, "pages_translated": r.pages,
+            "output": r.output, "source_language": job.lang.name, "paragraphs": r.paragraphs, "pages_translated": r.pages,
             "from_memory": r.from_memory, "seconds": round(r.seconds),
             "failed_providers": r.failed,
             "new_terms": {"agreed": sum(d["status"] == "agreed" for d in decisions),
@@ -222,20 +225,21 @@ def run_job(job: Job, vote: bool, notes: str) -> None:
 
 
 @tool
-def estimate(input_path: str) -> dict:
+def estimate(input_path: str, source_language: str = "auto") -> dict:
     """Size, cost and time of translating a .docx file, before spending anything.
-    Paragraphs already in the translation memory are free and are not counted."""
+    Paragraphs already in the translation memory are free and are not counted.
+    source_language: "auto" (detected from the document), "ru" or "en"."""
     path = resolve(input_path)
-    texts = list(dict.fromkeys(document_texts(path)))
-    cached = Store(db_path()).tm_get_many(texts) if os.path.exists(db_path()) else {}
+    lang = document_language(path, source_language)
+    texts = list(dict.fromkeys(document_texts(path, lang)))
+    cached = Store(db_path(), lang.store_lang).tm_get_many(texts) if os.path.exists(db_path()) else {}
     todo = [t for t in texts if t not in cached]
     pages = make_pages(todo, 2500)
     chars = sum(len(t) for t in todo)
-    tokens_in = chars / 3 + len(pages) * (450 + CONTEXT_CHARS / 3)
-    tokens_out = chars / 2.5
+    tokens_in, tokens_out = estimate_tokens(chars, len(pages), lang)
     prices = load_prices(str(home() / "prices.json"))
     return {
-        "file": path, "unique_paragraphs": len(texts), "already_in_memory": len(cached),
+        "file": path, "source_language": lang.name, "unique_paragraphs": len(texts), "already_in_memory": len(cached),
         "pages_to_translate": len(pages), "characters": chars,
         "estimated_tokens": {"in": round(tokens_in), "out": round(tokens_out)},
         "estimated_usd": {m: round((tokens_in * a + tokens_out * b) / 1e6, 3) for m, (a, b) in prices.items()},
@@ -246,8 +250,9 @@ def estimate(input_path: str) -> dict:
 
 @tool
 def translate(input_path: str, output_path: str = None, providers: str = None,
-              vote_terms_first: bool = False, notes: str = "", overwrite: bool = False) -> dict:
-    """Start translating a Russian .docx file into Kazakh in the background; returns a job id at once.
+              vote_terms_first: bool = False, notes: str = "", overwrite: bool = False,
+              source_language: str = "auto") -> dict:
+    """Start translating a Russian or English .docx file into Kazakh in the background; returns a job id at once.
     Then call job_status(job_id) every 20-30 seconds until status is "done".
 
     output_path: default is the input name + "_kk.docx" in the same folder (_kk_2.docx ... if that
@@ -256,9 +261,11 @@ def translate(input_path: str, output_path: str = None, providers: str = None,
       failover); or a list like "gemini,openai"; "fake" for a free dry run.
     vote_terms_first: let the models vote on key terms before translating (recommended for a new topic).
     notes: extra instructions for the models, e.g. "medical simulation centre documentation".
+    source_language: "auto" (detected from the document), "ru" or "en".
     Unchanged paragraphs come from the translation memory for free; an interrupted run continues
     where it stopped when started again with the same files."""
     source = resolve(input_path)
+    lang = document_language(source, source_language)
     chosen = choose_providers(providers)
     dry_run = any(p.name == "fake" for p in chosen)
     output = resolve(output_path, must_exist=False) if output_path else default_output(source, dry_run)
@@ -268,10 +275,11 @@ def translate(input_path: str, output_path: str = None, providers: str = None,
         for other in JOBS.values():
             if other.output == output and other.status not in ("done", "failed"):
                 raise ValueError(f"Job {other.id} is already writing {output}")
-        job = Job(uuid.uuid4().hex[:8], source, output, chosen)
+        job = Job(uuid.uuid4().hex[:8], source, output, chosen, lang)
         JOBS[job.id] = job
     threading.Thread(target=run_job, args=(job, vote_terms_first, notes), daemon=True).start()
-    return {"job_id": job.id, "output": output, "providers": [repr(p) for p in job.providers],
+    return {"job_id": job.id, "output": output, "source_language": lang.name,
+            "providers": [repr(p) for p in job.providers],
             "next": "call job_status with this job_id in 20-30 seconds"}
 
 
@@ -293,34 +301,39 @@ def job_status(job_id: str) -> dict:
 
 
 @tool
-def check(source_path: str, translation_path: str, judge: str = None, sample: int = 30) -> str:
+def check(source_path: str, translation_path: str, judge: str = None, sample: int = 30,
+          source_language: str = "auto") -> str:
     """Quality report: automatic checks on every paragraph (untranslated, half-translated, glued JSON,
     mixed alphabets, changed numbers ...) and which model wrote the problems.
     judge: optional provider name (e.g. "claude") for an AI judge with MQM error scores on `sample`
-    random paragraphs - use a different model than the translator. The full report is saved as a file."""
+    random paragraphs - use a different model than the translator. The full report is saved as a file.
+    source_language: "auto" (detected from the source document), "ru" or "en"."""
     src, tgt = resolve(source_path), resolve(translation_path)
+    lang = document_language(src, source_language)
     judge_provider = choose_providers(judge)[0] if judge else None
-    store = Store(db_path()) if os.path.exists(db_path()) else None
-    return evaluation.run_check(src, tgt, judge_provider, sample, store=store)
+    store = Store(db_path(), lang.store_lang) if os.path.exists(db_path()) else None
+    return evaluation.run_check(src, tgt, judge_provider, sample, store=store, lang=lang)
 
 
 @tool
-def translate_text(text: str, providers: str = None) -> dict:
-    """Translate a short Russian text (a sentence or a few paragraphs, one per line) into Kazakh,
-    using the translation memory and the agreed glossary. Good for a quick question or one paragraph."""
+def translate_text(text: str, providers: str = None, source_language: str = "auto") -> dict:
+    """Translate a short Russian or English text (a sentence or a few paragraphs, one per line) into Kazakh,
+    using the translation memory and the agreed glossary. Good for a quick question or one paragraph.
+    source_language: "auto" (detected from the text), "ru" or "en"."""
     lines = [normalize(line) for line in text.splitlines() if normalize(line)]
     if not lines:
         raise ValueError("No text to translate")
     if sum(map(len, lines)) > 10000:
         raise ValueError("Text is long - save it as a .docx file and use the translate tool")
+    lang = detect(lines) if source_language in (None, "", "auto") else get_language(source_language)
     provider_list = choose_providers(providers)
-    store = None if provider_list[0].name == "fake" else Store(db_path())
+    store = None if provider_list[0].name == "fake" else Store(db_path(), lang.store_lang)
     cached = store.tm_get_many(lines) if store else {}
     todo = [s for s in lines if s not in cached]
     translated = dict(cached)
     if todo:
-        glossary = Glossary.from_store(store) if store else None
-        engine = PageTranslator(provider_list[0], SOURCE, TARGET, glossary=glossary)
+        glossary = Glossary.from_store(store, lang) if store else None
+        engine = PageTranslator(provider_list[0], lang, glossary=glossary)
         translated.update(zip(todo, engine.translate(todo)))
         if store:
             store.tm_put_many([(s, translated[s], provider_list[0].name) for s in todo])
@@ -329,27 +342,32 @@ def translate_text(text: str, providers: str = None) -> dict:
 
 
 @tool
-def terms_list(status: str = None) -> list:
-    """The agreed glossary: Russian term -> Kazakh term, with each model's vote.
-    status: optional filter - agreed, disputed (the models disagreed: a human should decide), single, human."""
+def terms_list(status: str = None, source_language: str = "ru") -> list:
+    """The agreed glossary: Russian (or English) term -> Kazakh term, with each model's vote.
+    status: optional filter - agreed, disputed (the models disagreed: a human should decide), single, human.
+    source_language: "ru" (default) or "en" - each source language has its own glossary."""
     if not os.path.exists(db_path()):
         return []
-    return [r for r in Store(db_path()).term_rows() if not status or r["status"] == status]
+    store = Store(db_path(), get_language(source_language).store_lang)
+    return [r for r in store.term_rows() if not status or r["status"] == status]
 
 
 @tool
 def term_set(source: str, target: str) -> dict:
-    """Save a human glossary decision, e.g. source="заявки", target="өтінімдер".
+    """Save a human glossary decision, e.g. source="заявки", target="өтінімдер", or source="request",
+    target="өтінім" (the glossary it goes to, Russian or English, is chosen by the source term's alphabet).
     Models never change it, and every later translation uses it. Paragraphs already translated
     keep their old wording until they are translated again."""
-    Store(db_path()).term_put(source.strip(), target.strip(), status="human")
-    return {"saved": f"{source.strip()} -> {target.strip()}", "status": "human"}
+    lang = detect([source])
+    Store(db_path(), lang.store_lang).term_put(source.strip(), target.strip(), status="human")
+    return {"saved": f"{source.strip()} -> {target.strip()}", "status": "human", "source_language": lang.name}
 
 
 @server.resource("glossary://terms", mime_type="text/plain")
 def glossary_resource() -> str:
-    """The glossary as plain text, one 'Russian -> Kazakh [status]' per line."""
-    return "\n".join(f"{r['source']} -> {r['target']} [{r['status']}]" for r in terms_list()) or "(no terms yet)"
+    """The glossary as plain text, one 'Russian or English term -> Kazakh [status]' per line."""
+    rows = [r for code in ("ru", "en") for r in terms_list(source_language=code)]
+    return "\n".join(f"{r['source']} -> {r['target']} [{r['status']}]" for r in rows) or "(no terms yet)"
 
 
 def main() -> None:
