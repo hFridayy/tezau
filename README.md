@@ -2,7 +2,7 @@
 
 **Translate 75+ page Word documents from Russian to Kazakh in minutes, for under $1, with terminology that stays consistent.**
 
-[![tests](https://github.com/YOUR_NAME/tezau/actions/workflows/tests.yml/badge.svg)](https://github.com/YOUR_NAME/tezau/actions/workflows/tests.yml)
+[![tests](https://github.com/hFridayy/tezau/actions/workflows/tests.yml/badge.svg)](https://github.com/hFridayy/tezau/actions/workflows/tests.yml)
 ![python](https://img.shields.io/badge/python-3.10%2B-blue)
 ![license](https://img.shields.io/badge/license-MIT-green)
 
@@ -13,9 +13,9 @@ agreed term, so the next document is cheaper and more consistent than the last.
 
 <!-- demo: replace with docs/demo.gif -->
 
-## Results on a real 75-page document
+## Results on a real more than 70-pages document
 
-Measured on one 75-page Russian technical specification (2,280 paragraphs), October–November 2026.
+Measured on one more than 70-pages Russian technical specification (2,280 paragraphs), October–November 2026.
 
 | | Result |
 |---|---|
