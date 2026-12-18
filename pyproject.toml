@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "tezau"
 version = "0.1.0"
-description = "Translate large Word documents from Russian to Kazakh with LLMs, page by page, keeping the formatting."
+description = "Translate large Word documents from Russian or English to Kazakh with LLMs, page by page, keeping the formatting."
 readme = "README.md"
 requires-python = ">=3.10"
 license = "MIT"

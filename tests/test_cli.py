@@ -34,3 +34,23 @@ def test_escalate_needs_a_listed_provider(make_docx, tmp_path, monkeypatch):
         main(["translate", src, str(tmp_path / "o.docx"), "--providers", "fake", "--escalate", "claude=x"])
     assert main(["translate", src, str(tmp_path / "o.docx"), "--providers", "fake",
                  "--escalate", "fake=strong"]) == 0
+
+
+def test_english_terms_are_kept_apart(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    assert main(["terms", "set", "contract", "келісімшарт", "--from", "en"]) == 0
+    assert main(["terms", "set", "договор", "шарт"]) == 0
+    capsys.readouterr()
+    assert main(["terms", "list", "--from", "en"]) == 0
+    out = capsys.readouterr().out
+    assert "келісімшарт" in out and "договор" not in out
+
+
+def test_english_document_is_detected(make_docx, tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    src = make_docx(["The supply contract is signed.", "Terms of the supply contract."])
+    assert main(["estimate", src]) == 0
+    assert "(English)" in capsys.readouterr().out
+    out = str(tmp_path / "out.docx")
+    assert main(["translate", src, out, "--providers", "fake"]) == 0
+    assert "from English" in capsys.readouterr().out

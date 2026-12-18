@@ -7,15 +7,10 @@ paragraph is split into "runs" (<w:r>): pieces of text that share the same forma
 We translate in place - the original document keeps its structure (headings, tables,
 headers, footers, images) and only the words change.
 """
-import re
-
 from docx import Document
 from docx.document import Document as DocumentType
 from docx.oxml.ns import qn
 from docx.text.paragraph import Paragraph
-
-CYRILLIC = re.compile(r"[А-Яа-яЁё]")
-
 
 def open_document(path: str) -> DocumentType:
     return Document(path)
@@ -54,11 +49,6 @@ def iter_paragraphs(doc: DocumentType):
 def normalize(text: str) -> str:
     """Collapse line breaks, tabs and repeated spaces into single spaces."""
     return " ".join(text.split())
-
-
-def needs_translation(text: str) -> bool:
-    """Skip empty lines and paragraphs that are only numbers, codes or Latin text."""
-    return bool(CYRILLIC.search(text))
 
 
 def set_paragraph_text(p: Paragraph, text: str) -> None:

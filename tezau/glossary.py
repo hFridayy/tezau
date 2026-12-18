@@ -11,66 +11,35 @@ import re
 from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
 
+from .languages import RUSSIAN, get_language
 from .providers import ProviderError
 
 log = logging.getLogger(__name__)
 
-WORD = re.compile(r"[А-Яа-яЁё]+(?:-[А-Яа-яЁё]+)?")
 
-# Common Russian words that are never terms on their own (prepositions, pronouns, fillers).
-STOPWORDS = set("""
-а без более бы был была были было быть в вам вас весь во вот все всего всех вы где да даже для до его
-ее ей если есть еще же за и из или им их к как ко когда кто ли либо между мне может мы на над
-не него нее нет ни них но о об однако он она они оно от по под при про с со так также такой там
-те тем то того тоже той только том ты у уже хотя чем через что чтобы эта эти это этого этой этом
-этот является являются которые который которая которое которых которым настоящего настоящий
-настоящей данный данной данного иные иных случае случаях соответствии согласно течение также
-должен должна должно должны после перед каждый каждая каждое каждого каждой каждом один одна одно
-одного одной одном отдельно автоматически соответствующий соответствующая соответствующие
-соответствующими соответствующих необходимо возможность возможно можно нужно должна иметь
-быть будет будут были время раз всегда сразу далее ниже выше например любой любого других другой
-""".split())
+def stem(word: str, lang=RUSSIAN) -> str:
+    """A rough stem: 'договор', 'договора', 'договору' -> 'договор'; 'contracts' -> 'contract'."""
+    return get_language(lang).stem(word)
 
 
-# Russian noun and adjective endings, longest first.
-ENDINGS = sorted("""иями иях ией ием иям ами ями ого его ому ему ыми ими ых их ии ах ях ов ев ей ий ый ой
-ая яя ое ее ые ие ую юю ом ем ам ям ия ию а я о е ы и у ю ь""".split(), key=len, reverse=True)
-
-
-def stem(word: str) -> str:
-    """A rough Russian stem: drop the case ending, so 'договор', 'договора', 'договору' -> 'договор'."""
-    w = word.lower().replace("ё", "е")
-    for ending in ENDINGS:
-        if w.endswith(ending) and len(w) - len(ending) >= 3:
-            return w[:-len(ending)]
-    return w
-
-
-# Typical Russian verb endings: terms are nouns and noun phrases, so phrases with verbs are skipped.
-VERB_ENDINGS = ("ть", "ться", "тся", "ется", "ются", "ает", "яет", "ует", "ают", "яют", "уют")
-
-
-def is_verb_like(word: str) -> bool:
-    return len(word) > 4 and word.endswith(VERB_ENDINGS)
-
-
-def extract_terms(paragraphs: list, max_terms: int = 60, min_count: int = 3) -> list:
+def extract_terms(paragraphs: list, max_terms: int = 60, min_count: int = 3, lang=RUSSIAN) -> list:
     """Find repeated words and 1-3 word phrases - local and free, no API calls.
 
     Different forms of the same phrase ('договор поставки', 'договора поставки') are
     counted together by their stems; the most frequent form represents them.
     """
+    lang = get_language(lang)
     counts = Counter()
     forms = defaultdict(Counter)
     for paragraph in paragraphs:
-        words = [w.lower() for w in WORD.findall(paragraph)]
+        words = [w.lower() for w in lang.word.findall(paragraph)]
         for n in (1, 2, 3):
             for i in range(len(words) - n + 1):
                 gram = words[i:i + n]
-                if (gram[0] in STOPWORDS or gram[-1] in STOPWORDS
-                        or any(len(w) < 3 or is_verb_like(w) for w in gram)):
+                if (gram[0] in lang.stopwords or gram[-1] in lang.stopwords
+                        or any(len(w) < 3 or lang.is_verb_like(w) for w in gram)):
                     continue
-                key = tuple(stem(w) for w in gram)
+                key = tuple(lang.stem(w) for w in gram)
                 counts[key] += 1
                 forms[key][" ".join(gram)] += 1
 
@@ -179,13 +148,14 @@ class Glossary:
     """Agreed terms; for_text() returns only the terms that appear in a given text,
     so each request carries a few relevant lines, not the whole glossary."""
 
-    def __init__(self, entries: dict):
+    def __init__(self, entries: dict, lang=RUSSIAN):
+        self.lang = get_language(lang)
         self.entries = dict(entries)  # {source term: target}
-        self._stems = {term: [stem(w) for w in WORD.findall(term)] for term in self.entries}
+        self._stems = {term: [self.lang.stem(w) for w in self.lang.word.findall(term)] for term in self.entries}
 
     @classmethod
-    def from_store(cls, store) -> "Glossary":
-        return cls({source: target for source, (target, _status) in store.terms().items()})
+    def from_store(cls, store, lang=RUSSIAN) -> "Glossary":
+        return cls({source: target for source, (target, _status) in store.terms().items()}, lang)
 
     def __len__(self) -> int:
         return len(self.entries)
@@ -193,7 +163,7 @@ class Glossary:
     def for_text(self, text: str) -> list:
         """Terms whose words appear in the text with the same stems, in the same order.
         Stems must be EQUAL: a prefix match let 'поля' (stem 'пол') match 'пользователь'."""
-        stems_in_text = [stem(w) for w in WORD.findall(text)]
+        stems_in_text = [self.lang.stem(w) for w in self.lang.word.findall(text)]
         found = []
         for term, stems in self._stems.items():
             n = len(stems)
